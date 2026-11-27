@@ -1,0 +1,10 @@
+# Phase 1-2: just Redis. Celery workers, Prometheus and Grafana join in later phases.
+services:
+  redis:
+    image: redis:7.4-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 5
