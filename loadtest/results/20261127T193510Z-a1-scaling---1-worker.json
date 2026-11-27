@@ -1,0 +1,39 @@
+{
+  "label": "A1 scaling - 1 worker",
+  "jobs": 300,
+  "concurrency": 60,
+  "wall_s": 41.51,
+  "throughput_jobs_per_s": 7.23,
+  "succeeded": 300,
+  "failed": 0,
+  "rejected_503": 0,
+  "errors": 0,
+  "stream_resets": 0,
+  "fallbacks": 0,
+  "accept_ms": {
+    "p50": 37.9,
+    "p95": 873.9,
+    "p99": 1052.0
+  },
+  "accept_server_ms": {
+    "p50": "<= 25",
+    "p95": "<= 500",
+    "p99": "<= 500"
+  },
+  "ttft_s": {
+    "p50": 7.702,
+    "p95": 7.781,
+    "p99": 8.095
+  },
+  "e2e_s": {
+    "p50": 8.194,
+    "p95": 8.272,
+    "p99": 8.569
+  },
+  "rate_limits_by_key": {
+    "key-0": 0,
+    "key-1": 0,
+    "key-2": 0
+  },
+  "top_errors": {}
+}

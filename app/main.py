@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from functools import partial
 from dataclasses import asdict
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable
@@ -23,6 +25,7 @@ from app import metrics as m
 from app.config import Settings, get_settings
 from app.jobs import JobStore, QueueFullError
 from app.key_manager import RedisKeyManager
+from app.redis_client import make_redis
 from app.schemas import GenerateRequest, JobAccepted, JobView, PoolStatus
 from app.streaming import sse_events
 
@@ -32,11 +35,37 @@ STATIC_DIR = Path(__file__).parent / "static"
 Dispatch = Callable[[str], Awaitable[None]]
 
 
+# apply_async does blocking network I/O, so it runs in threads: a dedicated
+# pool sized to match Celery's broker_pool_limit (64), instead of the shared
+# default pool that asyncio.to_thread uses (min(32, CPUs + 4) threads).
+_DISPATCH_POOL = ThreadPoolExecutor(max_workers=64, thread_name_prefix="dispatch")
+
+
+def _warm_broker_connections(n: int = 32) -> None:
+    """Open broker connections at startup instead of during the first burst.
+
+    Measured: the first burst of 60 requests had p95 accept latency of ~750ms
+    on a cold API vs ~330ms warm, because each new publisher thread had to set
+    up its own broker connection.
+    """
+    from app.celery_app import celery
+
+    held = []
+    try:
+        for _ in range(n):
+            producer = celery.producer_pool.acquire(block=True, timeout=5)
+            producer.connection.ensure_connection(max_retries=1)
+            held.append(producer)
+    finally:
+        for producer in held:
+            producer.release()
+
+
 async def celery_dispatch(job_id: str) -> None:
     from app.celery_app import process_job
 
-    # apply_async does blocking network I/O; keep it off the event loop.
-    await asyncio.to_thread(process_job.apply_async, args=[job_id])
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(_DISPATCH_POOL, partial(process_job.apply_async, args=[job_id]))
 
 
 async def _count_stream(gen: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -59,7 +88,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        client = redis or Redis.from_url(settings.redis_url)
+        client = redis or make_redis(settings.redis_url, settings.redis_max_connections)
         app.state.redis = client
         app.state.jobs = JobStore(client, settings.max_queue_depth, settings.job_ttl_s)
         app.state.keys = None
@@ -67,6 +96,13 @@ def create_app(
             km = RedisKeyManager.from_key_list(client, settings.llm_api_keys)
             await km.register()
             app.state.keys = km
+        if dispatch is celery_dispatch:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    _DISPATCH_POOL, _warm_broker_connections
+                )
+            except Exception:
+                log.warning("could not pre-open broker connections", exc_info=True)
         try:
             yield
         finally:

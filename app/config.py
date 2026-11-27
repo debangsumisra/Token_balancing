@@ -24,12 +24,27 @@ class Settings:
     max_queue_depth: int = field(default_factory=lambda: int(os.getenv("MAX_QUEUE_DEPTH", "1000")))
     job_ttl_s: int = field(default_factory=lambda: int(os.getenv("JOB_TTL_S", "86400")))
     attempts_per_model: int = field(default_factory=lambda: int(os.getenv("ATTEMPTS_PER_MODEL", "3")))
-    # How many times Celery re-queues a job while every key is cooling down.
-    max_requeues: int = field(default_factory=lambda: int(os.getenv("MAX_REQUEUES", "5")))
+    # While every key is cooling down, jobs are requeued until they have waited
+    # MAX_WAIT_S in total (MAX_REQUEUES is only a safety net).
+    max_wait_s: float = field(default_factory=lambda: float(os.getenv("MAX_WAIT_S", "300")))
+    max_requeues: int = field(default_factory=lambda: int(os.getenv("MAX_REQUEUES", "100")))
     # How long one SSE read waits for new events before sending a keepalive.
-    stream_block_ms: int = field(default_factory=lambda: int(os.getenv("STREAM_BLOCK_MS", "15000")))
+    # Must stay well below the Redis socket timeout (see app/redis_client.py).
+    stream_block_ms: int = field(default_factory=lambda: int(os.getenv("STREAM_BLOCK_MS", "10000")))
+    redis_max_connections: int = field(
+        default_factory=lambda: int(os.getenv("REDIS_MAX_CONNECTIONS", "1000"))
+    )
     # Models clients may request. Empty = DEFAULT_MODEL plus FALLBACK_MODELS.
     allowed_models: list[str] = field(default_factory=lambda: _list("ALLOWED_MODELS"))
+
+    def __post_init__(self):
+        from app.redis_client import SOCKET_TIMEOUT_S
+
+        if self.stream_block_ms / 1000 >= SOCKET_TIMEOUT_S * 0.8:
+            raise ValueError(
+                f"STREAM_BLOCK_MS={self.stream_block_ms} is too close to the Redis socket "
+                f"timeout ({SOCKET_TIMEOUT_S}s); blocking reads would time out."
+            )
 
     def models_allowed(self) -> set[str]:
         return set(self.allowed_models) or {self.default_model, *self.fallback_models}

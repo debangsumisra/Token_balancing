@@ -125,7 +125,7 @@ panels = [
     ),
     stat(
         "Fallback rate",
-        'sum(rate(llm_fallbacks_total[5m])) / sum(rate(llm_jobs_total{status="succeeded"}[5m]))', 16,
+        '(sum(rate(llm_fallbacks_total[5m])) or vector(0)) / sum(rate(llm_jobs_total{status="succeeded"}[5m]))', 16,
         unit="percentunit", decimals=1,
         thresholds=[{"color": GREEN, "value": None}, {"color": AMBER, "value": 0.05}, {"color": RED, "value": 0.2}],
         desc="Share of answered jobs that needed a fallback model.",

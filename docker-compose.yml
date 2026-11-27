@@ -10,6 +10,12 @@ x-app-env: &app-env
   DEFAULT_MODEL: ${DEFAULT_MODEL:-claude-opus-5-5}
   FALLBACK_MODELS: ${FALLBACK_MODELS:-}
   MAX_QUEUE_DEPTH: ${MAX_QUEUE_DEPTH:-1000}
+  ATTEMPTS_PER_MODEL: ${ATTEMPTS_PER_MODEL:-3}
+  # Fake provider behavior (ignored when PROVIDER=anthropic)
+  FAKE_LATENCY_S: ${FAKE_LATENCY_S:-0.5}
+  FAKE_RATE_LIMIT_RATE: ${FAKE_RATE_LIMIT_RATE:-0.05}
+  FAKE_ERROR_RATE: ${FAKE_ERROR_RATE:-0.02}
+  FAKE_RETRY_AFTER_S: ${FAKE_RETRY_AFTER_S:-5}
 
 services:
   redis:
@@ -32,7 +38,11 @@ services:
 
   worker:
     build: .
-    command: celery -A app.celery_app worker -Q llm --loglevel=info --concurrency=4
+    # Reset the metrics directory before Python starts (stale files from a
+    # previous run would add old counts to new ones), then hand over to Celery.
+    command: >-
+      sh -c "rm -rf /tmp/prom && mkdir -p /tmp/prom &&
+      exec celery -A app.celery_app worker -Q llm --loglevel=info --concurrency=4"
     environment:
       <<: *app-env
       PROMETHEUS_MULTIPROC_DIR: /tmp/prom

@@ -1,0 +1,39 @@
+{
+  "label": "A2 scaling - 3 workers",
+  "jobs": 300,
+  "concurrency": 60,
+  "wall_s": 14.06,
+  "throughput_jobs_per_s": 21.34,
+  "succeeded": 300,
+  "failed": 0,
+  "rejected_503": 0,
+  "errors": 0,
+  "stream_resets": 0,
+  "fallbacks": 0,
+  "accept_ms": {
+    "p50": 132.3,
+    "p95": 813.9,
+    "p99": 1138.3
+  },
+  "accept_server_ms": {
+    "p50": "<= 100",
+    "p95": "<= 500",
+    "p99": "<= 500"
+  },
+  "ttft_s": {
+    "p50": 2.212,
+    "p95": 2.339,
+    "p99": 2.599
+  },
+  "e2e_s": {
+    "p50": 2.712,
+    "p95": 2.811,
+    "p99": 3.122
+  },
+  "rate_limits_by_key": {
+    "key-0": 0,
+    "key-1": 0,
+    "key-2": 0
+  },
+  "top_errors": {}
+}

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Unit tests (fakeredis)
+        run: pytest -q
+
+      - name: Integration tests (real Redis)
+        env:
+          INTEGRATION_REDIS_URL: redis://localhost:6379/15
+        run: pytest -q tests/test_integration_redis.py
+
+      - name: Dashboard JSON matches its generator
+        run: |
+          python monitoring/build_dashboard.py
+          git diff --exit-code monitoring/grafana/dashboards/
+
+      - name: Docker image builds
+        run: docker build -t sentinelai-gateway .

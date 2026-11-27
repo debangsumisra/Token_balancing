@@ -14,11 +14,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import shutil
+import random
+import time
 
 from celery import Celery
 from celery.signals import worker_init, worker_process_shutdown
-from redis.asyncio import Redis
+from app.redis_client import make_redis
 
 from app import metrics as m
 from app.config import get_settings
@@ -43,6 +44,9 @@ celery.conf.update(
     # hoard jobs that an idle worker could be running.
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
+    # Broker connections the API can use at once when publishing jobs
+    # (default 10). Matches the API's dispatch thread pool.
+    broker_pool_limit=64,
 )
 
 
@@ -51,13 +55,13 @@ def start_metrics_server(**_):
     from prometheus_client import CollectorRegistry, start_http_server
 
     port = int(os.getenv("WORKER_METRICS_PORT", "9100"))
-    mp_dir = os.getenv("PROMETHEUS_MULTIPROC_DIR")
-    if mp_dir:
+    if os.getenv("PROMETHEUS_MULTIPROC_DIR"):
         from prometheus_client import multiprocess
 
-        # Stale files from a previous run would add old counts to new ones.
-        shutil.rmtree(mp_dir, ignore_errors=True)
-        os.makedirs(mp_dir, exist_ok=True)
+        # The directory must exist, and be emptied of the previous run's files,
+        # BEFORE Python starts: prometheus_client opens its files as soon as
+        # app.metrics is imported, which is earlier than this hook runs. The
+        # container command does that (see docker-compose.yml).
         registry = CollectorRegistry()
         multiprocess.MultiProcessCollector(registry)
         start_http_server(port, registry=registry)
@@ -86,7 +90,7 @@ def _runtime() -> tuple[asyncio.AbstractEventLoop, WorkerDeps]:
         if not settings.llm_api_keys:
             raise RuntimeError("LLM_API_KEYS is not set")
         loop = asyncio.new_event_loop()
-        redis = Redis.from_url(settings.redis_url)
+        redis = make_redis(settings.redis_url, max_connections=50)
         keys = RedisKeyManager.from_key_list(redis, settings.llm_api_keys)
         loop.run_until_complete(keys.register())
         _deps = WorkerDeps(
@@ -106,19 +110,37 @@ def _fail(loop, deps: WorkerDeps, job_id: str, error: str) -> None:
     m.record_finished(job, "failed")
 
 
+def requeue_delay(soonest_key_s: float, retries: int, cap_s: float = 5.0) -> float:
+    """Wait for the soonest key, plus random jitter that grows with each requeue.
+
+    Without the jitter, every job that found all keys cooling wakes at the
+    same instant, one wins the key and the rest collide again (thundering
+    herd). Found in load testing: 17% of jobs gave up this way.
+    """
+    return soonest_key_s + random.uniform(0, min(cap_s, 0.5 * 2**retries))
+
+
 @celery.task(name="llm.process_job", bind=True)
 def process_job(self, job_id: str) -> str:
     loop, deps = _runtime()
     try:
         return loop.run_until_complete(run_job(job_id, deps))
     except RetryLater as e:
-        if self.request.retries >= settings.max_requeues:
-            _fail(loop, deps, job_id, "All API keys stayed rate-limited; gave up.")
+        # Give up on TIME waited, not on a requeue count: "5 requeues" means a
+        # different wait depending on how short the cooldowns are.
+        job = loop.run_until_complete(deps.jobs.get(job_id)) or {}
+        waited = time.time() - float(job.get("created_at", time.time()))
+        if waited >= settings.max_wait_s or self.request.retries >= settings.max_requeues:
+            _fail(
+                loop, deps, job_id,
+                f"All API keys stayed rate-limited for {waited:.0f}s; gave up.",
+            )
             return "failed"
         m.REQUEUES.labels(reason="keys_cooling").inc()
         loop.run_until_complete(deps.jobs.mark_queued(job_id, str(e)))
-        log.info("job %s: %s (requeue %d)", job_id, e, self.request.retries + 1)
-        raise self.retry(countdown=e.delay_s, max_retries=settings.max_requeues)
+        delay = requeue_delay(e.delay_s, self.request.retries)
+        log.info("job %s: %s; requeue %d in %.1fs", job_id, e, self.request.retries + 1, delay)
+        raise self.retry(countdown=delay, max_retries=settings.max_requeues)
     except Exception as e:
         # Don't leave the job stuck in "running" if something unexpected breaks.
         log.exception("job %s crashed", job_id)

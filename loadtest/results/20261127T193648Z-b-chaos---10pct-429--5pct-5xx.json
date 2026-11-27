@@ -1,0 +1,39 @@
+{
+  "label": "B chaos - 10pct 429, 5pct 5xx",
+  "jobs": 300,
+  "concurrency": 60,
+  "wall_s": 38.67,
+  "throughput_jobs_per_s": 7.76,
+  "succeeded": 300,
+  "failed": 0,
+  "rejected_503": 0,
+  "errors": 0,
+  "stream_resets": 6,
+  "fallbacks": 0,
+  "accept_ms": {
+    "p50": 84.1,
+    "p95": 752.7,
+    "p99": 957.9
+  },
+  "accept_server_ms": {
+    "p50": "<= 50",
+    "p95": "<= 500",
+    "p99": "<= 500"
+  },
+  "ttft_s": {
+    "p50": 3.68,
+    "p95": 19.327,
+    "p99": 32.578
+  },
+  "e2e_s": {
+    "p50": 4.245,
+    "p95": 19.816,
+    "p99": 33.071
+  },
+  "rate_limits_by_key": {
+    "key-0": 9,
+    "key-1": 10,
+    "key-2": 11
+  },
+  "top_errors": {}
+}

@@ -106,6 +106,25 @@ async def test_secrets_never_stored_in_redis(server):
     assert b"sk-" not in dump
 
 
+async def test_ring_rebuilds_itself_after_redis_loses_it(server):
+    """Found during load testing: after FLUSHALL every acquire said 'all keys
+    cooling down' and jobs were requeued for 60s until processes restarted."""
+    km = make_manager(server)
+    await km.register()
+    await fakeredis.FakeAsyncRedis(server=server).flushall()
+
+    lease = await km.acquire()
+    assert lease.key_id == "key-0"
+    assert len(await km.status()) == 3
+
+
+def test_stream_block_must_stay_below_socket_timeout():
+    from app.config import Settings
+
+    with pytest.raises(ValueError):
+        Settings(stream_block_ms=29_000)
+
+
 def test_empty_pool_rejected(server):
     with pytest.raises(ValueError):
         make_manager(server, keys=[])

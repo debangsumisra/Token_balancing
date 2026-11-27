@@ -121,6 +121,10 @@ class RedisKeyManager:
         for _ in range(len(self._secrets) + 1):
             raw = await self._select(keys=[self._ring, self._cooldowns, self._uses])
             if raw is None:
+                # An empty ring means Redis lost it (restart without persistence,
+                # FLUSHALL), not that every key is cooling down. Put it back.
+                if await self._redis.llen(self._ring) == 0 and await self.register():
+                    continue
                 raise AllKeysExhaustedError("All API keys are cooling down.")
             key_id = raw.decode() if isinstance(raw, bytes) else raw
             if key_id in self._secrets:

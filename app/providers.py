@@ -149,10 +149,12 @@ class FakeProvider:
         error_rate: float = 0.0,
         seed: int | None = None,
         script: list[str] | None = None,
+        retry_after_s: float = 30,
     ):
         self.latency_s = latency_s
         self.rate_limit_rate = rate_limit_rate
         self.error_rate = error_rate
+        self.retry_after_s = retry_after_s
         self._rng = random.Random(seed)
         self._script = list(script or [])
         self.calls: list[tuple[str, str]] = []  # (api_key, model)
@@ -164,14 +166,15 @@ class FakeProvider:
         if r < self.rate_limit_rate:
             return "429"
         if r < self.rate_limit_rate + self.error_rate:
-            return "500"
+            # Half fail up front, half drop the connection partway through.
+            return "500" if self._rng.random() < 0.5 else "500mid"
         return "ok"
 
     async def complete(self, *, api_key, model, prompt, max_tokens, on_text=None) -> Completion:
         self.calls.append((api_key, model))
         outcome = self._next_outcome()
         if outcome == "429":
-            raise RateLimited("fake 429", retry_after=30)
+            raise RateLimited("fake 429", retry_after=self.retry_after_s)
         if outcome == "500":
             raise TransientError("fake 500")
         if outcome == "400":
@@ -194,8 +197,15 @@ class FakeProvider:
 
 
 def build_provider(name: str) -> Provider:
+    import os
+
     if name == "anthropic":
         return AnthropicProvider()
     if name == "fake":
-        return FakeProvider(latency_s=0.5, rate_limit_rate=0.1, error_rate=0.05)
+        return FakeProvider(
+            latency_s=float(os.getenv("FAKE_LATENCY_S", "0.5")),
+            rate_limit_rate=float(os.getenv("FAKE_RATE_LIMIT_RATE", "0.05")),
+            error_rate=float(os.getenv("FAKE_ERROR_RATE", "0.02")),
+            retry_after_s=float(os.getenv("FAKE_RETRY_AFTER_S", "5")),
+        )
     raise ValueError(f"Unknown PROVIDER {name!r} (use 'fake' or 'anthropic')")

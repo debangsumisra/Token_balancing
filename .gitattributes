@@ -1,0 +1,3 @@
+# Keep LF endings so files copied into Linux containers behave the same on every OS.
+* text=auto eol=lf
+*.png binary

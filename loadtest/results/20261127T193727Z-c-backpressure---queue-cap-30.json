@@ -1,0 +1,39 @@
+{
+  "label": "C backpressure - queue cap 30",
+  "jobs": 400,
+  "concurrency": 150,
+  "wall_s": 16.73,
+  "throughput_jobs_per_s": 7.11,
+  "succeeded": 119,
+  "failed": 0,
+  "rejected_503": 281,
+  "errors": 0,
+  "stream_resets": 0,
+  "fallbacks": 0,
+  "accept_ms": {
+    "p50": 2083.5,
+    "p95": 8720.5,
+    "p99": 10999.8
+  },
+  "accept_server_ms": {
+    "p50": "<= 100",
+    "p95": "<= 500",
+    "p99": "<= 500"
+  },
+  "ttft_s": {
+    "p50": 6.009,
+    "p95": 11.139,
+    "p99": 13.512
+  },
+  "e2e_s": {
+    "p50": 6.416,
+    "p95": 11.559,
+    "p99": 14.001
+  },
+  "rate_limits_by_key": {
+    "key-0": 0,
+    "key-1": 0,
+    "key-2": 0
+  },
+  "top_errors": {}
+}

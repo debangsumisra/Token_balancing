@@ -296,7 +296,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(llm_fallbacks_total[5m])) / sum(rate(llm_jobs_total{status=\"succeeded\"}[5m]))",
+          "expr": "(sum(rate(llm_fallbacks_total[5m])) or vector(0)) / sum(rate(llm_jobs_total{status=\"succeeded\"}[5m]))",
           "legendFormat": "",
           "refId": "A"
         }

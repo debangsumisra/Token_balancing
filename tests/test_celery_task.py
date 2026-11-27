@@ -4,6 +4,7 @@ These are plain (sync) tests because the task drives its own event loop.
 """
 
 import asyncio
+import time
 from dataclasses import replace
 
 import fakeredis
@@ -75,6 +76,26 @@ def test_gives_up_after_max_requeues(runtime, monkeypatch):
     assert ca.process_job.apply(args=[job_id]).get() == "failed"
     job = loop.run_until_complete(deps.jobs.get(job_id))
     assert "stayed rate-limited" in job["error"]
+
+
+def test_requeue_delays_are_spread_out():
+    """Thundering-herd fix: jobs requeued together must not all wake together."""
+    delays = [ca.requeue_delay(3.0, retries=3) for _ in range(200)]
+    assert min(delays) >= 3.0
+    assert max(delays) - min(delays) > 2.0  # spread across the jitter window
+    assert len({round(d, 2) for d in delays}) > 150
+
+
+def test_gives_up_on_time_waited_not_requeue_count(runtime, monkeypatch):
+    loop, deps = runtime
+    monkeypatch.setattr(ca, "settings", replace(ca.settings, max_wait_s=60, max_requeues=100))
+    deps.provider._script = ["429"]
+    job_id = _job(loop, deps)
+    # Pretend the job was submitted 2 minutes ago.
+    loop.run_until_complete(deps.jobs._update(job_id, {"created_at": f"{time.time() - 120:.3f}"}))
+
+    assert ca.process_job.apply(args=[job_id]).get() == "failed"
+    assert "for 120s" in loop.run_until_complete(deps.jobs.get(job_id))["error"]
 
 
 def test_unexpected_crash_marks_job_failed(runtime):

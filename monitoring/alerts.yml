@@ -17,7 +17,7 @@ groups:
 
       - alert: HighFallbackRate
         expr: |
-          sum(rate(llm_fallbacks_total[5m]))
+          (sum(rate(llm_fallbacks_total[5m])) or vector(0))
             / sum(rate(llm_jobs_total{status="succeeded"}[5m])) > 0.2
         for: 5m
         labels: { severity: warning }
