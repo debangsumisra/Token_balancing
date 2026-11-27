@@ -11,16 +11,20 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Awaitable, Callable
 
-from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.responses import JSONResponse
+from pathlib import Path
+
+from fastapi import FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from redis.asyncio import Redis
 
 from app.config import Settings, get_settings
 from app.jobs import JobStore, QueueFullError
 from app.key_manager import RedisKeyManager
 from app.schemas import GenerateRequest, JobAccepted, JobView, PoolStatus
+from app.streaming import sse_events
 
 log = logging.getLogger(__name__)
+STATIC_DIR = Path(__file__).parent / "static"
 
 Dispatch = Callable[[str], Awaitable[None]]
 
@@ -100,6 +104,31 @@ def create_app(
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found")
         return JobView.from_record(job)
+
+    @app.get("/stream/{job_id}")
+    async def stream(job_id: str, request: Request, last_event_id: str | None = Header(None)):
+        """Live tokens for a job over Server-Sent Events. Safe to reconnect."""
+        jobs: JobStore = request.app.state.jobs
+        if await jobs.get(job_id) is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return StreamingResponse(
+            sse_events(
+                jobs,
+                job_id,
+                last_event_id=last_event_id,
+                block_ms=settings.stream_block_ms,
+                is_disconnected=request.is_disconnected,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",  # stop nginx from buffering the stream
+            },
+        )
+
+    @app.get("/", include_in_schema=False)
+    async def demo_page():
+        return FileResponse(STATIC_DIR / "index.html")
 
     @app.get("/keys/status", response_model=PoolStatus)
     async def key_status(request: Request):

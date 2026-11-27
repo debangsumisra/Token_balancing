@@ -137,7 +137,9 @@ class FakeProvider:
 
     rate_limit_rate / error_rate inject 429s and 5xx-style failures so you can
     watch key rotation, backoff and fallback work. `script` forces an exact
-    sequence of outcomes (handy in tests): each item is "ok", "429", "500" or "400".
+    sequence of outcomes (handy in tests): each item is "ok", "429", "500",
+    "400", or "500mid" (streams a few tokens, THEN fails, like a dropped
+    connection halfway through a response).
     """
 
     def __init__(
@@ -176,7 +178,9 @@ class FakeProvider:
             raise PermanentError("fake 400")
 
         words = f"[{model}] echo: {prompt}".split()[:max_tokens]
-        for w in words:
+        for i, w in enumerate(words):
+            if outcome == "500mid" and i == 2:
+                raise TransientError("fake connection drop mid-stream")
             await asyncio.sleep(self.latency_s / max(len(words), 1))
             if on_text is not None:
                 await on_text(w + " ")

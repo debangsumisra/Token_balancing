@@ -74,7 +74,7 @@ def process_job(self, job_id: str) -> str:
                 deps.jobs.mark_failed(job_id, "All API keys stayed rate-limited; gave up.")
             )
             return "failed"
-        loop.run_until_complete(deps.jobs.mark_queued(job_id))
+        loop.run_until_complete(deps.jobs.mark_queued(job_id, str(e)))
         log.info("job %s: %s (requeue %d)", job_id, e, self.request.retries + 1)
         raise self.retry(countdown=e.delay_s, max_retries=settings.max_requeues)
     except Exception as e:

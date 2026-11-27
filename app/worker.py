@@ -75,6 +75,22 @@ async def run_job(job_id: str, deps: WorkerDeps) -> str:
     rate_limits = transient = 0
     last_error = "unknown error"
 
+    # Tokens go to the job's event stream as they arrive (read by /stream/{id}).
+    # If an attempt dies mid-stream and we retry, the client already has half
+    # an answer; a "reset" event tells it to throw that away first.
+    streamed = False
+
+    async def on_text(text: str) -> None:
+        nonlocal streamed
+        streamed = True
+        await deps.jobs.publish(job_id, {"type": "token", "text": text})
+
+    async def reset_if_needed(model: str) -> None:
+        nonlocal streamed
+        if streamed:
+            await deps.jobs.publish(job_id, {"type": "reset", "model": model})
+            streamed = False
+
     for model in chain:
         # Only transient errors use up this model's attempts. A 429 is about the
         # KEY, not the model: it puts that key on cooldown, and once every key is
@@ -88,12 +104,14 @@ async def run_job(job_id: str, deps: WorkerDeps) -> str:
             except AllKeysExhaustedError:
                 raise RetryLater(await _next_cooldown_s(deps.keys, p.default_cooldown_s))
 
+            await reset_if_needed(model)
             try:
                 out = await deps.provider.complete(
                     api_key=lease.secret,
                     model=model,
                     prompt=job["prompt"],
                     max_tokens=int(job["max_tokens"]),
+                    on_text=on_text,
                 )
             except RateLimited as e:
                 rate_limits += 1

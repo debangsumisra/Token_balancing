@@ -9,7 +9,7 @@ An async LLM gateway. It accepts generation requests without waiting for the mod
 | 1 | FastAPI front door: `POST /generate` returns a job ID straight away | ✅ |
 | 2 | Redis-backed distributed key balancer (atomic Lua scripts) | ✅ |
 | 3 | Celery workers, retries with backoff, model fallback, requeue on key exhaustion | ✅ |
-| 4 | Token streaming over SSE (`/stream/{job_id}`) | ⏳ |
+| 4 | Token streaming over SSE (`/stream/{job_id}`), demo page at `/` | ✅ |
 | 5 | Prometheus metrics and Grafana dashboard | ⏳ |
 | 6 | Load test and benchmark results | ⏳ |
 
@@ -50,6 +50,8 @@ all keys cooling -> requeue the job in Celery, delayed until the soonest key rec
 - **Safe to run twice.** Workers acknowledge a task only after finishing it (`acks_late`), so a crashed worker's job gets redelivered. `run_job` skips jobs that are already finished, so redelivery can't bill a request twice.
 - **One job per worker at a time.** `prefetch_multiplier=1` stops a busy worker from hoarding slow LLM jobs that idle workers could run.
 - **Backpressure.** `/generate` returns `503` with `Retry-After` when the broker queue reaches `MAX_QUEUE_DEPTH`. The check reads Celery's own queue length, so it can't drift out of sync. It's a soft limit: N simultaneous requests can overshoot it by at most N.
+- **Streaming that survives a reconnect.** Workers write every token to a per-job **Redis Stream**, and `/stream/{id}` serves it as Server-Sent Events. A Stream, not pub/sub: pub/sub drops messages nobody is listening for, so a client that connected late would lose the first tokens. Every SSE event carries the Stream ID, so a reconnecting `EventSource` sends `Last-Event-ID` and resumes exactly where it stopped.
+- **Retries don't garble the stream.** If an attempt fails halfway through a response and the worker retries, it first sends a `reset` event so the client clears the partial text. The status update and the final `done` event are written in the same Redis transaction as the result, so a client can never get `done` before the result is saved.
 - **Provider-neutral.** Workers talk to a `Provider` interface. `AnthropicProvider` uses the official SDK with its built-in retries off, so this gateway decides on rotation. `FakeProvider` simulates latency, 429s and 5xx errors for free.
 
 ## Run it
@@ -82,6 +84,8 @@ See `.env.example` for all settings.
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/generate` | `{prompt, model?, max_tokens?}` → `202` with `job_id`, or `503` if the queue is full or the broker is down |
+| `GET` | `/stream/{job_id}` | Server-Sent Events: `status`, `token`, `reset`, `done`. Supports `Last-Event-ID` |
+| `GET` | `/` | Demo page: type a prompt and watch the tokens stream in |
 | `GET` | `/jobs/{job_id}` | Status, result, model used, whether a fallback ran, token counts, latency |
 | `GET` | `/keys/status` | Health of each key: cooldown remaining, use count, failure count (no secrets) |
 | `GET` | `/health` | Redis connectivity |
@@ -89,11 +93,12 @@ See `.env.example` for all settings.
 ## Tests
 
 ```bash
-pytest -q    # 32 tests, no Redis or Docker needed (uses fakeredis)
+pytest -q    # 39 tests, no Redis or Docker needed (uses fakeredis)
 ```
 
 They cover:
 - **Key balancer:** round-robin order, cooldowns shared between workers, even spread under concurrency, secrets never reaching Redis.
 - **Worker:** 429 switches keys, 5xx backs off, model fallback, permanent errors, a redelivered job not running twice, a provider stuck sending `Retry-After: 0`.
 - **Celery task:** requeue then give up, a crash marks the job failed.
+- **Streaming:** live consumption while a worker runs, `reset` after a failure mid-stream, resuming with `Last-Event-ID`, an expired event log.
 - **API:** backpressure, broker down.

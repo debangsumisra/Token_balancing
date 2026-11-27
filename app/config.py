@@ -26,6 +26,8 @@ class Settings:
     attempts_per_model: int = field(default_factory=lambda: int(os.getenv("ATTEMPTS_PER_MODEL", "3")))
     # How many times Celery re-queues a job while every key is cooling down.
     max_requeues: int = field(default_factory=lambda: int(os.getenv("MAX_REQUEUES", "5")))
+    # How long one SSE read waits for new events before sending a keepalive.
+    stream_block_ms: int = field(default_factory=lambda: int(os.getenv("STREAM_BLOCK_MS", "15000")))
 
 
 def get_settings() -> Settings:

@@ -52,9 +52,9 @@ def test_requeues_while_keys_cool_then_gives_up(runtime, monkeypatch):
     requeued = []
     real_mark_queued = deps.jobs.mark_queued
 
-    async def spy(job_id):
+    async def spy(job_id, reason=""):
         requeued.append(job_id)
-        await real_mark_queued(job_id)
+        await real_mark_queued(job_id, reason)
 
     deps.jobs.mark_queued = spy
     deps.provider._script = ["429"]

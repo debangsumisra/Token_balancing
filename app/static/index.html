@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SentinelAI Gateway</title>
+<style>
+  :root { --bg:#fafaf9; --fg:#1c1917; --muted:#78716c; --card:#fff; --line:#e7e5e4; --accent:#2563eb; --warn:#b45309; --ok:#15803d; --bad:#b91c1c; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0c0a09; --fg:#f5f5f4; --muted:#a8a29e; --card:#1c1917; --line:#292524; --accent:#60a5fa; --warn:#fbbf24; --ok:#4ade80; --bad:#f87171; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.sub { color: var(--muted); margin: 0 0 24px; }
+  textarea { width:100%; min-height:90px; padding:12px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--fg); font:inherit; }
+  button { margin-top:8px; padding:8px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  #out { margin-top:20px; padding:16px; min-height:80px; white-space:pre-wrap; border:1px solid var(--line); border-radius:8px; background:var(--card); }
+  #log { margin-top:12px; font:12px/1.6 ui-monospace, monospace; color:var(--muted); }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+</style>
+</head>
+<body>
+<main>
+  <h1>SentinelAI Gateway</h1>
+  <p class="sub">Your prompt is queued, picked up by a worker, and streamed back over Server-Sent Events.</p>
+  <textarea id="prompt">Explain backpressure in one paragraph.</textarea>
+  <button id="go">Generate</button>
+  <div id="out" aria-live="polite"></div>
+  <div id="log"></div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+function log(msg, cls) {
+  const line = document.createElement("div");
+  line.textContent = `${new Date().toLocaleTimeString()}  ${msg}`;
+  if (cls) line.className = cls;
+  $("log").prepend(line);
+}
+
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  $("out").textContent = "";
+  $("log").textContent = "";
+  const t0 = performance.now();
+  let first = null;
+
+  const res = await fetch("/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: $("prompt").value }),
+  });
+  const body = await res.json();
+  if (!res.ok) { log(`${res.status}: ${body.detail}`, "bad"); $("go").disabled = false; return; }
+  log(`queued job ${body.job_id.slice(0, 8)} (queue depth ${body.queue_depth})`);
+
+  const es = new EventSource(body.stream_url);
+  es.addEventListener("status", (e) => {
+    const d = JSON.parse(e.data);
+    log(`${d.status}${d.attempt ? " (attempt " + d.attempt + ")" : ""}${d.reason ? ": " + d.reason : ""}`,
+        d.status === "queued" && d.reason ? "warn" : "");
+  });
+  es.addEventListener("token", (e) => {
+    if (first === null) { first = performance.now(); log(`first token after ${Math.round(first - t0)} ms`); }
+    $("out").textContent += JSON.parse(e.data).text;
+  });
+  es.addEventListener("reset", (e) => {
+    log(`attempt failed mid-stream; retrying on ${JSON.parse(e.data).model}`, "warn");
+    $("out").textContent = "";
+  });
+  es.addEventListener("done", (e) => {
+    const d = JSON.parse(e.data);
+    if (d.result && !$("out").textContent) $("out").textContent = d.result;
+    log(`${d.status} in ${Math.round(performance.now() - t0)} ms${d.model_used ? " via " + d.model_used : ""}${d.error ? ": " + d.error : ""}`,
+        d.status === "succeeded" ? "ok" : "bad");
+    es.close();
+    $("go").disabled = false;
+  });
+};
+</script>
+</body>
+</html>
