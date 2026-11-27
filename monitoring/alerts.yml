@@ -1,0 +1,42 @@
+groups:
+  - name: sentinelai
+    rules:
+      - alert: QueueBacklog
+        expr: sum(llm_queue_depth) > 100
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} jobs waiting; workers are not keeping up."
+
+      - alert: AllKeysCoolingDown
+        expr: sum(llm_keys_healthy) == 0 and sum(llm_keys_total) > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Every API key is rate-limited. Jobs are being requeued."
+
+      - alert: HighFallbackRate
+        expr: |
+          sum(rate(llm_fallbacks_total[5m]))
+            / sum(rate(llm_jobs_total{status="succeeded"}[5m])) > 0.2
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Over 20% of jobs need a fallback model; the primary model is struggling."
+
+      - alert: HighFailureRate
+        expr: |
+          sum(rate(llm_jobs_total{status="failed"}[5m]))
+            / sum(rate(llm_jobs_total[5m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Over 5% of jobs are failing."
+
+      - alert: SlowJobsP95
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(llm_job_duration_seconds_bucket[5m]))) > 30
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "p95 job latency is {{ $value | humanizeDuration }}."

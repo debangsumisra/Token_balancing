@@ -28,6 +28,11 @@ class Settings:
     max_requeues: int = field(default_factory=lambda: int(os.getenv("MAX_REQUEUES", "5")))
     # How long one SSE read waits for new events before sending a keepalive.
     stream_block_ms: int = field(default_factory=lambda: int(os.getenv("STREAM_BLOCK_MS", "15000")))
+    # Models clients may request. Empty = DEFAULT_MODEL plus FALLBACK_MODELS.
+    allowed_models: list[str] = field(default_factory=lambda: _list("ALLOWED_MODELS"))
+
+    def models_allowed(self) -> set[str]:
+        return set(self.allowed_models) or {self.default_model, *self.fallback_models}
 
 
 def get_settings() -> Settings:

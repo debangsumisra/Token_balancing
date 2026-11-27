@@ -10,7 +10,7 @@ An async LLM gateway. It accepts generation requests without waiting for the mod
 | 2 | Redis-backed distributed key balancer (atomic Lua scripts) | ✅ |
 | 3 | Celery workers, retries with backoff, model fallback, requeue on key exhaustion | ✅ |
 | 4 | Token streaming over SSE (`/stream/{job_id}`), demo page at `/` | ✅ |
-| 5 | Prometheus metrics and Grafana dashboard | ⏳ |
+| 5 | Prometheus metrics, Grafana dashboard, alert rules | ✅ |
 | 6 | Load test and benchmark results | ⏳ |
 
 ## Architecture
@@ -54,12 +54,51 @@ all keys cooling -> requeue the job in Celery, delayed until the soonest key rec
 - **Retries don't garble the stream.** If an attempt fails halfway through a response and the worker retries, it first sends a `reset` event so the client clears the partial text. The status update and the final `done` event are written in the same Redis transaction as the result, so a client can never get `done` before the result is saved.
 - **Provider-neutral.** Workers talk to a `Provider` interface. `AnthropicProvider` uses the official SDK with its built-in retries off, so this gateway decides on rotation. `FakeProvider` simulates latency, 429s and 5xx errors for free.
 
+## Observability
+
+The API serves `/metrics`, and each worker container serves `:9100`. Prometheus finds every worker replica through Docker DNS, and Grafana loads the **SentinelAI Gateway** dashboard automatically.
+
+| Metric | Type | What it answers |
+|---|---|---|
+| `llm_queue_depth` | gauge | Are workers keeping up? |
+| `llm_job_duration_seconds` | histogram | p50/p95/p99 end-to-end latency, including queue wait |
+| `llm_queue_wait_seconds` | histogram | How long jobs sit before a worker starts them |
+| `llm_time_to_first_token_seconds` | histogram | How long before the user sees text |
+| `llm_provider_request_seconds{model,outcome}` | histogram | Provider latency, split into ok / 429 / 5xx / 4xx |
+| `llm_jobs_total{status,model}` | counter | Throughput and success rate |
+| `llm_fallbacks_total{from_model,to_model}` | counter | Fallback rate |
+| `llm_rate_limits_total{key_id}` | counter | Which keys hit their quota |
+| `llm_keys_healthy` / `llm_key_cooldown_seconds` | gauge | Key pool health |
+| `llm_tokens_total{model,direction}` | counter | Token throughput |
+| `llm_cost_usd_total{model}` | counter | Estimated spend (prices in `app/pricing.py`) |
+| `llm_requeues_total`, `llm_generate_rejected_total` | counter | Backpressure in action |
+
+Useful queries:
+
+```promql
+# p95 end-to-end latency
+histogram_quantile(0.95, sum by (le) (rate(llm_job_duration_seconds_bucket[5m])))
+# fallback rate
+sum(rate(llm_fallbacks_total[5m])) / sum(rate(llm_jobs_total{status="succeeded"}[5m]))
+# spend per hour
+sum(rate(llm_cost_usd_total[5m])) * 3600
+```
+
+**Alerts** (`monitoring/alerts.yml`): queue backlog, all keys cooling down, fallback rate > 20%, failure rate > 5%, p95 latency > 30s.
+
+**Decisions:**
+- **Workers use multiprocess mode.** Celery runs several processes per container. Each one writes its metrics to a shared directory, and the parent process serves the combined total.
+- **Labels stay low-cardinality.** Routes are labeled by template (`/jobs/{job_id}`), never by raw path. Models are checked against an allow-list (`/generate` returns 422 for anything else), so a client can't create unlimited time series. A test confirms that job IDs never show up in `/metrics`.
+- **The dashboard is code.** `monitoring/build_dashboard.py` generates the JSON. Headline numbers are stat tiles, trends are time series with one measure per panel, and red/amber/green is used only where a value has a good/bad meaning.
+
 ## Run it
 
 **With Docker (recommended):**
 
 ```bash
-docker compose up --build --scale worker=3     # API at http://localhost:8000/docs
+docker compose up --build --scale worker=3
+# API + demo page: http://localhost:8000    API docs: /docs
+# Grafana:         http://localhost:3000    Prometheus: http://localhost:9090
 ```
 
 By default this runs the **fake provider**: no API keys needed, no cost, and about 10% simulated 429s, so you can watch rotation working in `/keys/status`. For real Claude calls:
@@ -93,7 +132,7 @@ See `.env.example` for all settings.
 ## Tests
 
 ```bash
-pytest -q    # 39 tests, no Redis or Docker needed (uses fakeredis)
+pytest -q    # 45 tests, no Redis or Docker needed (uses fakeredis)
 ```
 
 They cover:
@@ -101,4 +140,5 @@ They cover:
 - **Worker:** 429 switches keys, 5xx backs off, model fallback, permanent errors, a redelivered job not running twice, a provider stuck sending `Retry-After: 0`.
 - **Celery task:** requeue then give up, a crash marks the job failed.
 - **Streaming:** live consumption while a worker runs, `reset` after a failure mid-stream, resuming with `Last-Event-ID`, an expired event log.
-- **API:** backpressure, broker down.
+- **Metrics:** cost math, counters after success / 429 / fallback, `/metrics` gauges, no job IDs in labels.
+- **API:** backpressure, broker down, unknown model rejected.

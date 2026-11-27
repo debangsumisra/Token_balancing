@@ -7,16 +7,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from typing import Awaitable, Callable
-
 from pathlib import Path
+from typing import AsyncIterator, Awaitable, Callable
 
 from fastapi import FastAPI, Header, HTTPException, Request, status
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from redis.asyncio import Redis
 
+from app import api_metrics as am
+from app import metrics as m
 from app.config import Settings, get_settings
 from app.jobs import JobStore, QueueFullError
 from app.key_manager import RedisKeyManager
@@ -34,6 +37,15 @@ async def celery_dispatch(job_id: str) -> None:
 
     # apply_async does blocking network I/O; keep it off the event loop.
     await asyncio.to_thread(process_job.apply_async, args=[job_id])
+
+
+async def _count_stream(gen: AsyncIterator[str]) -> AsyncIterator[str]:
+    am.ACTIVE_STREAMS.inc()
+    try:
+        async for chunk in gen:
+            yield chunk
+    finally:
+        am.ACTIVE_STREAMS.dec()
 
 
 def create_app(
@@ -61,7 +73,37 @@ def create_app(
             if redis is None:
                 await client.aclose()
 
-    app = FastAPI(title="SentinelAI Gateway", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="SentinelAI Gateway", version="0.5.0", lifespan=lifespan)
+    allowed_models = settings.models_allowed()
+
+    @app.middleware("http")
+    async def http_metrics(request: Request, call_next):
+        start = time.perf_counter()
+        response = await call_next(request)
+        # Label by route TEMPLATE (/jobs/{job_id}), never the raw path, or every
+        # job ID would become a new time series.
+        route = request.scope.get("route")
+        path = getattr(route, "path", "unmatched")
+        if path != "/metrics":
+            m.HTTP_REQUESTS.labels(request.method, path, str(response.status_code)).inc()
+            m.HTTP_LATENCY.labels(request.method, path).observe(time.perf_counter() - start)
+        return response
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics(request: Request):
+        """Prometheus scrape endpoint. Pool and queue gauges are read fresh from Redis."""
+        try:
+            am.QUEUE_DEPTH.set(await request.app.state.jobs.depth())
+            km: RedisKeyManager | None = request.app.state.keys
+            if km is not None:
+                keys = await km.status()
+                am.KEYS_TOTAL.set(len(keys))
+                am.KEYS_HEALTHY.set(sum(k.healthy for k in keys))
+                for k in keys:
+                    am.KEY_COOLDOWN.labels(key_id=k.key_id).set(k.cooldown_remaining_s)
+        except Exception:
+            log.warning("could not refresh gauges from Redis", exc_info=True)
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/health")
     async def health(request: Request):
@@ -74,10 +116,17 @@ def create_app(
     @app.post("/generate", response_model=JobAccepted, status_code=status.HTTP_202_ACCEPTED)
     async def generate(body: GenerateRequest, request: Request):
         jobs: JobStore = request.app.state.jobs
+        model = body.model or settings.default_model
+        if model not in allowed_models:
+            # Also keeps the `model` metric label bounded.
+            raise HTTPException(
+                status_code=422, detail=f"Model not allowed. Choose one of: {sorted(allowed_models)}"
+            )
         try:
-            job = await jobs.create(body.prompt, body.model or settings.default_model, body.max_tokens)
+            job = await jobs.create(body.prompt, model, body.max_tokens)
         except QueueFullError:
             # Backpressure: tell clients to retry later instead of piling up work.
+            m.GENERATE_REJECTED.labels(reason="queue_full").inc()
             raise HTTPException(
                 status_code=503, detail="Queue is full, retry later.", headers={"Retry-After": "5"}
             )
@@ -86,6 +135,7 @@ def create_app(
             await dispatch(job_id)
         except Exception:
             log.exception("dispatch failed for job %s", job_id)
+            m.GENERATE_REJECTED.labels(reason="broker_down").inc()
             await jobs.delete(job_id)
             raise HTTPException(
                 status_code=503, detail="Job queue unavailable.", headers={"Retry-After": "5"}
@@ -112,12 +162,14 @@ def create_app(
         if await jobs.get(job_id) is None:
             raise HTTPException(status_code=404, detail="Job not found")
         return StreamingResponse(
-            sse_events(
-                jobs,
-                job_id,
-                last_event_id=last_event_id,
-                block_ms=settings.stream_block_ms,
-                is_disconnected=request.is_disconnected,
+            _count_stream(
+                sse_events(
+                    jobs,
+                    job_id,
+                    last_event_id=last_event_id,
+                    block_ms=settings.stream_block_ms,
+                    is_disconnected=request.is_disconnected,
+                )
             ),
             media_type="text/event-stream",
             headers={

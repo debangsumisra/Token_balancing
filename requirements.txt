@@ -4,6 +4,7 @@ redis>=5.0
 pydantic>=2.6
 celery[redis]>=5.4
 anthropic>=2.0
+prometheus-client>=0.20
 
 # dev / test
 pytest>=8
