@@ -6,18 +6,26 @@ import os
 from dataclasses import dataclass, field
 
 
+def _list(name: str, default: str = "") -> list[str]:
+    return [x.strip() for x in os.getenv(name, default).split(",") if x.strip()]
+
+
 @dataclass(frozen=True)
 class Settings:
     redis_url: str = field(default_factory=lambda: os.getenv("REDIS_URL", "redis://localhost:6379/0"))
     # Comma-separated provider API keys. Never commit real keys.
-    llm_api_keys: list[str] = field(
-        default_factory=lambda: [k for k in os.getenv("LLM_API_KEYS", "").split(",") if k.strip()]
-    )
+    llm_api_keys: list[str] = field(default_factory=lambda: _list("LLM_API_KEYS"))
+    # "fake" (free, simulated) or "anthropic" (real Claude calls).
+    provider: str = field(default_factory=lambda: os.getenv("PROVIDER", "fake"))
+    default_model: str = field(default_factory=lambda: os.getenv("DEFAULT_MODEL", "claude-opus-5-5"))
+    # Tried in order when the requested model keeps failing. Empty = no fallback.
+    fallback_models: list[str] = field(default_factory=lambda: _list("FALLBACK_MODELS"))
     # Backpressure: reject new jobs with 503 once this many are waiting.
     max_queue_depth: int = field(default_factory=lambda: int(os.getenv("MAX_QUEUE_DEPTH", "1000")))
-    # How long finished job records stay in Redis.
     job_ttl_s: int = field(default_factory=lambda: int(os.getenv("JOB_TTL_S", "86400")))
-    default_model: str = field(default_factory=lambda: os.getenv("DEFAULT_MODEL", "default"))
+    attempts_per_model: int = field(default_factory=lambda: int(os.getenv("ATTEMPTS_PER_MODEL", "3")))
+    # How many times Celery re-queues a job while every key is cooling down.
+    max_requeues: int = field(default_factory=lambda: int(os.getenv("MAX_REQUEUES", "5")))
 
 
 def get_settings() -> Settings:

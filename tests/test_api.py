@@ -3,22 +3,41 @@ import httpx
 import pytest
 
 from app.config import Settings
+from app.jobs import CELERY_QUEUE
 from app.main import create_app
 
 
-@pytest.fixture
-async def client():
-    settings = Settings(
+def make_settings(**kw):
+    base = dict(
         redis_url="unused",
         llm_api_keys=["sk-a", "sk-b"],
         max_queue_depth=3,
         job_ttl_s=60,
         default_model="test-model",
     )
-    app = create_app(settings, redis=fakeredis.FakeAsyncRedis())
+    base.update(kw)
+    return Settings(**base)
+
+
+@pytest.fixture
+def redis():
+    return fakeredis.FakeAsyncRedis()
+
+
+async def _client(app):
+    transport = httpx.ASGITransport(app=app)
+    return httpx.AsyncClient(transport=transport, base_url="http://test")
+
+
+@pytest.fixture
+async def client(redis):
+    async def dispatch(job_id):
+        # Stand-in for Celery: push onto the same broker list Celery would use.
+        await redis.rpush(CELERY_QUEUE, job_id)
+
+    app = create_app(make_settings(), redis=redis, dispatch=dispatch)
     async with app.router.lifespan_context(app):
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        async with await _client(app) as c:
             yield c
 
 
@@ -56,6 +75,18 @@ async def test_backpressure_returns_503_when_queue_full(client):
     r = await client.post("/generate", json={"prompt": "x"})
     assert r.status_code == 503
     assert r.headers["retry-after"] == "5"
+
+
+async def test_dispatch_failure_returns_503_and_cleans_up(redis):
+    async def broken_dispatch(job_id):
+        raise ConnectionError("broker down")
+
+    app = create_app(make_settings(), redis=redis, dispatch=broken_dispatch)
+    async with app.router.lifespan_context(app):
+        async with await _client(app) as c:
+            r = await c.post("/generate", json={"prompt": "x"})
+    assert r.status_code == 503
+    assert await redis.keys("llm:job:*") == []  # no orphaned job record
 
 
 async def test_key_status_does_not_leak_secrets(client):

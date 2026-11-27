@@ -1,6 +1,6 @@
 # SentinelAI Gateway
 
-An async LLM gateway. It accepts generation requests without waiting for the model, queues them in Redis, and spreads the work across a pool of provider API keys. A key that gets rate-limited (HTTP 429) is put on cooldown for **every** process, not only the one that saw the error.
+An async LLM gateway. It accepts generation requests without waiting for the model, queues them, and has a pool of Celery workers process them across a set of provider API keys. A key that gets rate-limited (HTTP 429) is put on cooldown for **every** worker, not only the one that saw the error.
 
 ## Status
 
@@ -8,56 +8,92 @@ An async LLM gateway. It accepts generation requests without waiting for the mod
 |---|---|---|
 | 1 | FastAPI front door: `POST /generate` returns a job ID straight away | ✅ |
 | 2 | Redis-backed distributed key balancer (atomic Lua scripts) | ✅ |
-| 3 | Celery workers, retries with backoff, model fallback | ⏳ |
+| 3 | Celery workers, retries with backoff, model fallback, requeue on key exhaustion | ✅ |
 | 4 | Token streaming over SSE (`/stream/{job_id}`) | ⏳ |
 | 5 | Prometheus metrics and Grafana dashboard | ⏳ |
-| 6 | Full docker-compose stack, load test, benchmark results | ⏳ |
+| 6 | Load test and benchmark results | ⏳ |
 
 ## Architecture
 
 ```
-client ──POST /generate──▶ FastAPI ──▶ Redis queue ──▶ workers (Phase 3)
-                              │                           │
-                              └──── Redis key ring ◀──────┘
-                                    (shared cooldowns, usage counters)
+client ──POST /generate──▶ FastAPI ──apply_async──▶ Redis (Celery broker, queue "llm")
+   ▲                          │                              │
+   └──GET /jobs/{id}──────────┤                              ▼
+                              │                    Celery workers (N processes)
+                              │                              │
+                              └──── Redis: job records ◀─────┤
+                                    Redis: key ring  ◀───────┘  acquire / report 429
+                                                             │
+                                                             ▼
+                                                  LLM provider (Anthropic / fake)
+```
+
+## How a worker handles one job
+
+```
+for model in [requested, *FALLBACK_MODELS]:
+    429           -> put that key on cooldown for every worker, try the next key now (no sleep)
+    5xx / timeout -> exponential backoff with full jitter, retry (uses up an attempt)
+    4xx / refusal -> fail immediately; retrying won't help
+    attempts used up -> fall back to the next model
+all keys cooling -> requeue the job in Celery, delayed until the soonest key recovers
 ```
 
 ## Design decisions
 
-- **The state that has to be shared lives in Redis.** The first version (`App.py`) kept key cooldowns in Python memory. With N workers that means N separate pools, each unaware of the others' 429s. `app/key_manager.py` moves that state into Redis.
-- **Atomic operations.** Key selection, cooldown reporting and the queue-depth check each run as a single Lua script. Concurrent workers can't race on the rotation cursor, and concurrent requests can't push the queue past its limit.
-- **One clock.** Cooldowns use Redis's `TIME`, not each machine's clock, so clock skew between hosts can't bring a key back early.
-- **Secrets stay out of Redis.** Redis stores only key IDs (`key-0`, `key-1`, ...). The secrets stay in process memory, loaded from the environment. A test checks this.
-- **Backpressure.** When the queue reaches `MAX_QUEUE_DEPTH`, `/generate` returns `503` with a `Retry-After` header instead of accepting work it can't serve.
-- **Cooldowns never get shorter.** If two workers report the same key with different `Retry-After` values, the longer one wins.
+- **The state that has to be shared lives in Redis.** The first version (`App.py`) kept key cooldowns in Python memory, so N workers meant N separate pools, each unaware of the others' 429s. `app/key_manager.py` moves that state into Redis.
+- **Atomic operations.** Key selection and cooldown reporting are each one Lua script, so concurrent workers can't race on the rotation cursor.
+- **One clock.** Cooldowns use Redis's `TIME`, so clock skew between hosts can't bring a key back early.
+- **Secrets stay out of Redis.** Redis stores only key IDs (`key-0`, ...). A test checks this.
+- **A 429 is about the key, not the model.** Rate limits don't use up a model's retry attempts. Only 5xx errors and timeouts do. (An early version got this wrong and failed jobs that only needed a cooldown; a test caught it.)
+- **Never sleep through a cooldown.** When every key is cooling down, the worker hands the job back to Celery with a countdown and moves on, instead of blocking a worker slot.
+- **Safe to run twice.** Workers acknowledge a task only after finishing it (`acks_late`), so a crashed worker's job gets redelivered. `run_job` skips jobs that are already finished, so redelivery can't bill a request twice.
+- **One job per worker at a time.** `prefetch_multiplier=1` stops a busy worker from hoarding slow LLM jobs that idle workers could run.
+- **Backpressure.** `/generate` returns `503` with `Retry-After` when the broker queue reaches `MAX_QUEUE_DEPTH`. The check reads Celery's own queue length, so it can't drift out of sync. It's a soft limit: N simultaneous requests can overshoot it by at most N.
+- **Provider-neutral.** Workers talk to a `Provider` interface. `AnthropicProvider` uses the official SDK with its built-in retries off, so this gateway decides on rotation. `FakeProvider` simulates latency, 429s and 5xx errors for free.
 
 ## Run it
 
-```bash
-python -m venv .venv
-.venv\Scripts\activate          # Windows  (source .venv/bin/activate on macOS/Linux)
-pip install -r requirements.txt
+**With Docker (recommended):**
 
-docker compose up -d redis       # needs Docker Desktop running
-copy .env.example .env           # then add your keys
-uvicorn app.main:app --reload    # docs at http://localhost:8000/docs
+```bash
+docker compose up --build --scale worker=3     # API at http://localhost:8000/docs
 ```
 
-Set `LLM_API_KEYS` in your environment before starting. (The app reads environment variables; it doesn't load `.env` on its own yet.)
+By default this runs the **fake provider**: no API keys needed, no cost, and about 10% simulated 429s, so you can watch rotation working in `/keys/status`. For real Claude calls:
+
+```bash
+PROVIDER=anthropic LLM_API_KEYS=sk-ant-...,sk-ant-... docker compose up --build
+```
+
+**Without Docker** (Redis still has to run somewhere):
+
+```bash
+python -m venv .venv && .venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload
+celery -A app.celery_app worker -Q llm --loglevel=info --pool=solo   # --pool=solo on Windows
+```
+
+See `.env.example` for all settings.
 
 ## API
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/generate` | `{prompt, model?, max_tokens?}` → `202` with `job_id`, or `503` when the queue is full |
-| `GET` | `/jobs/{job_id}` | Job status and result |
+| `POST` | `/generate` | `{prompt, model?, max_tokens?}` → `202` with `job_id`, or `503` if the queue is full or the broker is down |
+| `GET` | `/jobs/{job_id}` | Status, result, model used, whether a fallback ran, token counts, latency |
 | `GET` | `/keys/status` | Health of each key: cooldown remaining, use count, failure count (no secrets) |
 | `GET` | `/health` | Redis connectivity |
 
 ## Tests
 
 ```bash
-pytest -q
+pytest -q    # 32 tests, no Redis or Docker needed (uses fakeredis)
 ```
 
-The tests run against `fakeredis`, which executes the real Lua scripts, so no Redis server is needed. They cover round-robin order, cooldowns shared between workers, cooldown expiry, even spread under 30 concurrent requests, backpressure, and secrets never reaching Redis.
+They cover:
+- **Key balancer:** round-robin order, cooldowns shared between workers, even spread under concurrency, secrets never reaching Redis.
+- **Worker:** 429 switches keys, 5xx backs off, model fallback, permanent errors, a redelivered job not running twice, a provider stuck sending `Retry-After: 0`.
+- **Celery task:** requeue then give up, a crash marks the job failed.
+- **API:** backpressure, broker down.

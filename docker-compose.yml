@@ -1,4 +1,12 @@
-# Phase 1-2: just Redis. Celery workers, Prometheus and Grafana join in later phases.
+# Phase 3: Redis + API + Celery workers. Prometheus and Grafana join in Phase 5.
+#   docker compose up --build --scale worker=3
+x-app-env: &app-env
+  REDIS_URL: redis://redis:6379/0
+  LLM_API_KEYS: ${LLM_API_KEYS:-fake-key-1,fake-key-2,fake-key-3}
+  PROVIDER: ${PROVIDER:-fake}
+  DEFAULT_MODEL: ${DEFAULT_MODEL:-claude-opus-5-5}
+  FALLBACK_MODELS: ${FALLBACK_MODELS:-}
+
 services:
   redis:
     image: redis:7.4-alpine
@@ -8,3 +16,20 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       retries: 5
+
+  api:
+    build: .
+    environment: *app-env
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: celery -A app.celery_app worker -Q llm --loglevel=info --concurrency=4
+    environment: *app-env
+    depends_on:
+      redis:
+        condition: service_healthy
